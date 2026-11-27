@@ -1,0 +1,8 @@
+{
+	"extraScripts": [],
+	"webpackOverrides": {
+		"externals": {
+			"electron": "commonjs electron"
+		}
+	}
+}
