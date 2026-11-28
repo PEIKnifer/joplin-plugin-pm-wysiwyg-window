@@ -2,7 +2,7 @@
 	"manifest_version": 1,
 	"id": "com.yuzx.wysiwyg-window",
 	"app_min_version": "3.7",
-	"version": "1.0.0",
+	"version": "1.0.1",
 	"name": "所见即所得窗口",
 	"description": "顶部按钮切换到这套所见即所得。图片按宽高占位，只解码视口上下附近。保存按官方富文本：整篇网页再译成 Markdown。",
 	"author": "yuzx",
