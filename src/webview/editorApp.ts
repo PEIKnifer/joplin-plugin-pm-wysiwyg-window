@@ -19,7 +19,7 @@ import TableHeader from '@tiptap/extension-table-header';
 import TaskList from '@tiptap/extension-task-list';
 import TaskItem from '@tiptap/extension-task-item';
 import { EditorState, Plugin, PluginKey, TextSelection } from '@tiptap/pm/state';
-import { DOMParser, DOMSerializer } from '@tiptap/pm/model';
+import { DOMParser, DOMSerializer, Slice } from '@tiptap/pm/model';
 import { Decoration, DecorationSet } from '@tiptap/pm/view';
 import { LazyImage, syncImageSelection } from './imageExtension';
 import { MathBlock, MathInline } from './mathExtension';
@@ -37,6 +37,10 @@ const {
 	clipboardHtmlFragment,
 	flattenCopiedListHtml,
 	unwrapSingleParagraph,
+	embedSlicePayload,
+	readSlicePayload,
+	withoutSlicePayload,
+	loneParagraphSlice,
 } = require('./paste');
 
 const JoplinCode = Code.extend({
@@ -1080,7 +1084,34 @@ function markdownForResource(file: File, id: string, mime: string): string {
 function insertMarkdown(markdown: string) {
 	let html = markdownToHtml(markdown);
 	if (markdown.trim().indexOf('\n') < 0) html = unwrapSingleParagraph(html);
-	if (html && html.trim()) editor.chain().focus().insertContent(html).run();
+	if (html && html.trim()) insertHtmlLikeNote(html);
+}
+
+// Markdown 渲染出的 <br> 后面带着换行符。insertContent 会保留这个换行符，段内就多出一行。
+// 这里和打开笔记用同一种解析，换行符按 HTML 空白折掉，硬换行只留一个。
+function insertHtmlLikeNote(html: string) {
+	if (!editor || !html) return;
+	try {
+		const parsed = new window.DOMParser().parseFromString('<body>' + html + '</body>', 'text/html');
+		const parsedSlice = DOMParser.fromSchema(editor.schema).parseSlice(parsed.body);
+		if (!parsedSlice.content.size) return;
+		editor.view.dispatch(editor.state.tr.replaceSelection(parsedSlice).scrollIntoView());
+		editor.view.focus();
+	} catch (_error) {
+		setStatus('这段没有粘进去。');
+	}
+}
+
+function insertCopiedSlice(payload: any): boolean {
+	if (!editor || !editor.view) return false;
+	try {
+		const slice = Slice.fromJSON(editor.schema, payload);
+		editor.view.dispatch(editor.state.tr.replaceSelection(slice).scrollIntoView());
+		editor.view.focus();
+		return true;
+	} catch (_error) {
+		return false;
+	}
 }
 
 async function insertFiles(files: ArrayLike<File>, started: string = noteId) {
@@ -1182,6 +1213,9 @@ function enqueuePaste(job: () => Promise<void>) {
 
 async function handlePaste(started: string, text: string, html: string, images: File[], files: File[]) {
 	if (!editor || noteId !== started) return;
+	const copied = readSlicePayload(html);
+	if (copied && insertCopiedSlice(copied)) return;
+	html = withoutSlicePayload(html);
 	if (shouldPasteResources(text, html, images.length > 0)) {
 		if (images.length) await insertFiles(images, started);
 		else if (files.length) await insertFiles(files, started);
@@ -1195,7 +1229,7 @@ async function handlePaste(started: string, text: string, html: string, images: 
 	if (html) {
 		const rendered = await pastedHtmlForEditor(html);
 		if (noteId !== started || !rendered || !rendered.trim()) return;
-		editor.chain().focus().insertContent(rendered).run();
+		insertHtmlLikeNote(rendered);
 		return;
 	}
 	if (text && noteId === started) editor.chain().focus().insertContent(plainTextToHtml(text)).run();
@@ -1479,21 +1513,329 @@ function selectionClipboard(): { html: string; text: string } | null {
 	const state = editor.state;
 	const selection = state.selection;
 	if (selection.empty) return null;
+	const slice = selection.content();
 	const serializer = DOMSerializer.fromSchema(state.schema);
 	const holder = document.createElement('div');
-	const $from = state.doc.resolve(selection.from);
-	const $to = state.doc.resolve(selection.to);
-	if ($from.sameParent($to) && $from.parent.isTextblock) {
-		holder.appendChild(serializer.serializeFragment($from.parent.content.cut($from.parentOffset, $to.parentOffset)));
-	} else {
-		holder.appendChild(serializer.serializeFragment(selection.content().content));
-	}
-	const html = flattenCopiedListHtml(holder.innerHTML);
-	if (!html) return null;
+	holder.appendChild(serializer.serializeFragment(slice.content));
+	const htmlInner = flattenCopiedListHtml(holder.innerHTML);
+	if (!htmlInner) return null;
 	return {
-		html: html,
-		text: htmlToMarkdown(html, { disableEscapeContent: true }),
+		html: embedSlicePayload(htmlInner, slice.toJSON()),
+		text: htmlToMarkdown(htmlInner, { disableEscapeContent: true }),
 	};
+}
+
+// 完整复制记在编辑器里，不经过系统剪贴板，也不把选区转成 Markdown。
+// 空选区不覆盖上一次。单独一个闭合段落在粘贴时打开，避免插进另一段中间把那段拆开。
+let fullCopySlice: any = null;
+let fullCopyAt: { copy: number; cut: number; paste: number } = { copy: 0, cut: 0, paste: 0 };
+
+function captureFullCopy(): any | null {
+	if (!editor || !editor.state) return null;
+	const selection = editor.state.selection;
+	if (selection.empty) return null;
+	const slice = selection.content();
+	if (!slice || !slice.content.size) return null;
+	const json = slice.toJSON();
+	if (!json || !Array.isArray(json.content) || !json.content.length) return null;
+	return json;
+}
+
+function beginFullCopy(action: 'copy' | 'cut' | 'paste'): boolean {
+	const now = Date.now();
+	if (now - fullCopyAt[action] < 500) return false;
+	fullCopyAt[action] = now;
+	return true;
+}
+
+function fullCopy() {
+	if (!beginFullCopy('copy')) return;
+	const captured = captureFullCopy();
+	if (!captured) {
+		setStatus(fullCopySlice ? '没有选区。上一次完整复制还在。' : '请先选中要复制的内容。');
+		return;
+	}
+	fullCopySlice = captured;
+	setStatus('已完整复制。剪贴板还是原来的。');
+}
+
+function fullCut() {
+	if (!beginFullCopy('cut')) return;
+	const captured = captureFullCopy();
+	if (!captured) {
+		setStatus(fullCopySlice ? '没有选区。上一次完整复制还在。' : '请先选中要剪切的内容。');
+		return;
+	}
+	fullCopySlice = captured;
+	const removed = editor.chain().focus().deleteSelection().run();
+	setStatus(removed ? '已完整剪切。剪贴板还是原来的。' : '选区已保存，但没有从笔记里删掉。');
+}
+
+function selectionInCodeBlock(): boolean {
+	const sel = editor.state.selection as any;
+	if (sel.node && sel.node.type && sel.node.type.name === 'codeBlock') return true;
+	return Boolean(sel.$from && sel.$from.parent && sel.$from.parent.type && sel.$from.parent.type.name === 'codeBlock');
+}
+
+function fullPaste() {
+	if (!beginFullCopy('paste')) return;
+	if (!fullCopySlice) {
+		setStatus('还没有完整复制的内容。先用 Ctrl+Shift+C 或 Ctrl+Shift+X。');
+		return;
+	}
+	if (!editor || selectionInCodeBlock()) {
+		setStatus('代码块里不贴这段。');
+		return;
+	}
+	if (insertCopiedSlice(loneParagraphSlice(fullCopySlice))) setStatus('已粘贴完整复制的内容。');
+	else setStatus('这段没有粘进去。');
+}
+
+function bindFullCopy() {
+	document.addEventListener('keydown', (event) => {
+		if (event.isComposing || event.altKey || event.repeat) return;
+		if (!(event.ctrlKey || event.metaKey) || !event.shiftKey) return;
+		if (event.code !== 'KeyC' && event.code !== 'KeyX' && event.code !== 'KeyQ') return;
+		const target = event.target as HTMLElement | null;
+		const typingElsewhere = target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA');
+		if (typingElsewhere) return;
+		const overlay = document.getElementById('overlay');
+		if (overlay && !overlay.hidden) return;
+		event.preventDefault();
+		event.stopPropagation();
+		if (event.code === 'KeyC') fullCopy();
+		else if (event.code === 'KeyX') fullCut();
+		else fullPaste();
+	}, true);
+}
+
+// ProseMirror 的 posAtCoords 在编辑区矩形外返回 null，MouseDown.move 就停手。
+// 行首行末贴着边缘，按住稍微一偏就出框。按住期间把窗外坐标夹回可见边缘再选：
+// 左边是这一行行首，右边是这一行行末；上下滚动，让新行继续经过指针。
+let outsideDrag: { id: number; x: number; y: number; raf: number } | null = null;
+
+function visibleEditorBox(): { left: number; top: number; right: number; bottom: number } | null {
+	if (!editor || !editor.view) return null;
+	const dom = editor.view.dom.getBoundingClientRect();
+	const port = $('editor').getBoundingClientRect();
+	const left = Math.max(dom.left, port.left);
+	const right = Math.min(dom.right, port.right);
+	const top = Math.max(dom.top, port.top);
+	const bottom = Math.min(dom.bottom, port.bottom);
+	if (right - left < 4 || bottom - top < 4) return null;
+	return { left, right, top, bottom };
+}
+
+function pointerIsOutside(x: number, y: number): boolean {
+	const box = visibleEditorBox();
+	if (!box) return false;
+	return x < box.left - 1 || x > box.right + 1 || y < box.top - 1 || y > box.bottom + 1;
+}
+
+function selectionMouseDown(): {
+	mightDrag: unknown;
+	anchorRange: { from: number; to: number } | null;
+	lastPos: number;
+	didMove: boolean;
+	done: () => void;
+} | null {
+	const input = editor && editor.view && (editor.view as any).input;
+	return input && input.mouseDown ? input.mouseDown : null;
+}
+
+function lineBoundary(view: { state: { doc: { content: { size: number } } }; coordsAtPos: (pos: number, side?: number) => { left: number; right: number; top: number; bottom: number } }, pos: number, dir: -1 | 1): number {
+	const docSize = view.state.doc.content.size;
+	let edge = pos;
+	let prev: { left: number; right: number; top: number; bottom: number };
+	try {
+		prev = view.coordsAtPos(pos, dir);
+	} catch (_error) {
+		return pos;
+	}
+	for (let step = 1; step <= 4000; step += 1) {
+		const next = pos + dir * step;
+		if (next < 0 || next > docSize) break;
+		let coords: { left: number; right: number; top: number; bottom: number };
+		try {
+			coords = view.coordsAtPos(next, dir > 0 ? -1 : 1);
+		} catch (_error) {
+			break;
+		}
+		const sameLine = coords.bottom > prev.top + 1 && coords.top < prev.bottom - 1;
+		if (!sameLine) break;
+		if (dir > 0 && coords.left + 1 < prev.left) break;
+		if (dir < 0 && coords.right - 1 > prev.right) break;
+		edge = next;
+		prev = coords;
+	}
+	return edge;
+}
+
+function extendOutsideSelection(x: number, y: number, allowScroll: boolean): boolean {
+	const mouseDown = selectionMouseDown();
+	if (!mouseDown || mouseDown.mightDrag || !editor || !editor.view) return false;
+	mouseDown.didMove = true;
+	const scroller = $('editor');
+	const before = scroller.scrollTop;
+	let box = visibleEditorBox();
+	if (!box) return false;
+	let scrolled = false;
+	if (allowScroll) {
+		let dy = 0;
+		if (y < box.top) dy = Math.max(y - box.top, -16);
+		else if (y > box.bottom) dy = Math.min(y - box.bottom, 16);
+		if (dy) scroller.scrollTop += dy;
+		scrolled = scroller.scrollTop !== before;
+		box = visibleEditorBox() || box;
+	}
+	const view = editor.view;
+	let found: { pos: number } | null = null;
+	for (let inset = 1; inset <= 12 && !found; inset += 3) {
+		const cx = Math.min(box.right - inset, Math.max(box.left + inset, x));
+		const cy = Math.min(box.bottom - inset, Math.max(box.top + inset, y));
+		found = view.posAtCoords({ left: cx, top: cy });
+	}
+	if (!found) return scrolled;
+	let head = found.pos;
+	if (x < box.left) head = lineBoundary(view, head, -1);
+	else if (x > box.right) head = lineBoundary(view, head, 1);
+	const doc = view.state.doc;
+	const anchor = mouseDown.anchorRange;
+	let anchorPos = view.state.selection.anchor;
+	if (anchor) {
+		if (anchor.from < head) anchorPos = anchor.from;
+		else if (anchor.to > head) anchorPos = anchor.to;
+		else anchorPos = anchor.from;
+	}
+	let selection;
+	try {
+		selection = TextSelection.between(doc.resolve(anchorPos), doc.resolve(head));
+	} catch (_error) {
+		return scrolled;
+	}
+	mouseDown.lastPos = head;
+	if (!selection.eq(view.state.selection)) {
+		view.dispatch(view.state.tr.setSelection(selection).setMeta('pointer', true));
+	}
+	return scrolled;
+}
+
+function cancelOutsideRaf() {
+	if (!outsideDrag || !outsideDrag.raf) return;
+	window.cancelAnimationFrame(outsideDrag.raf);
+	outsideDrag.raf = 0;
+}
+
+function tickOutsideSelect() {
+	if (!outsideDrag) return;
+	outsideDrag.raf = 0;
+	const mouseDown = selectionMouseDown();
+	if (!mouseDown || mouseDown.mightDrag) return;
+	if (!pointerIsOutside(outsideDrag.x, outsideDrag.y)) return;
+	const more = extendOutsideSelection(outsideDrag.x, outsideDrag.y, true);
+	if (more && outsideDrag) outsideDrag.raf = window.requestAnimationFrame(tickOutsideSelect);
+}
+
+function scheduleOutsideTick() {
+	if (!outsideDrag || outsideDrag.raf) return;
+	outsideDrag.raf = window.requestAnimationFrame(tickOutsideSelect);
+}
+
+function finishOutsideSelect(x: number, y: number) {
+	const current = outsideDrag;
+	if (!current) return;
+	cancelOutsideRaf();
+	outsideDrag = null;
+	const dom = editor && editor.view ? editor.view.dom as HTMLElement : null;
+	if (dom) {
+		try { dom.releasePointerCapture(current.id); } catch (_error) { /* 松开时捕获已经结束 */ }
+	}
+	const mouseDown = selectionMouseDown();
+	if (mouseDown && pointerIsOutside(x, y)) mouseDown.done();
+}
+
+function trackOutsidePointer(x: number, y: number, buttons: number): 'stop' | 'pass' {
+	if (!outsideDrag) return 'pass';
+	if ((buttons & 1) === 0) {
+		finishOutsideSelect(x, y);
+		return 'pass';
+	}
+	outsideDrag.x = x;
+	outsideDrag.y = y;
+	const mouseDown = selectionMouseDown();
+	if (!mouseDown) {
+		finishOutsideSelect(x, y);
+		return 'pass';
+	}
+	if (!pointerIsOutside(x, y)) {
+		cancelOutsideRaf();
+		return 'pass';
+	}
+	if (mouseDown.mightDrag) {
+		scheduleOutsideTick();
+		return 'pass';
+	}
+	extendOutsideSelection(x, y, false);
+	const box = visibleEditorBox();
+	if (box && (y < box.top - 1 || y > box.bottom + 1)) scheduleOutsideTick();
+	return 'stop';
+}
+
+function bindOutsideDragSelect() {
+	const dom = editor.view.dom as HTMLElement;
+	const root: Document | ShadowRoot = (editor.view as any).root || document;
+	let pointerId: number | null = null;
+	dom.addEventListener('pointerdown', (event: PointerEvent) => {
+		if (event.button !== 0) return;
+		if (!dom.contains(event.target as Node)) return;
+		pointerId = event.pointerId;
+		try { dom.setPointerCapture(event.pointerId); } catch (_error) { /* 捕获失败时，仍靠窗口内的 mousemove */ }
+	});
+	dom.addEventListener('mousedown', (event: MouseEvent) => {
+		if (event.button !== 0 || pointerId == null) return;
+		const mouseDown = selectionMouseDown();
+		if (!mouseDown) {
+			try { dom.releasePointerCapture(pointerId); } catch (_error) { /* 没有按下中的指针 */ }
+			pointerId = null;
+			return;
+		}
+		if (mouseDown.mightDrag) {
+			try { dom.releasePointerCapture(pointerId); } catch (_error) { /* 交给原来的拖拽 */ }
+		}
+		outsideDrag = { id: pointerId, x: event.clientX, y: event.clientY, raf: 0 };
+	});
+	root.addEventListener('mousemove', (event: MouseEvent) => {
+		const action = trackOutsidePointer(event.clientX, event.clientY, event.buttons);
+		if (action !== 'stop') return;
+		event.stopPropagation();
+		event.preventDefault();
+	}, true);
+	window.addEventListener('pointermove', (event: PointerEvent) => {
+		if (!outsideDrag || event.pointerId !== outsideDrag.id) return;
+		trackOutsidePointer(event.clientX, event.clientY, event.buttons);
+	});
+	const finishFromPointer = (event: PointerEvent) => {
+		if (pointerId != null && event.pointerId === pointerId && !outsideDrag) {
+			try { dom.releasePointerCapture(pointerId); } catch (_error) { /* 已经松开 */ }
+			pointerId = null;
+		}
+		if (!outsideDrag || event.pointerId !== outsideDrag.id) return;
+		finishOutsideSelect(event.clientX, event.clientY);
+		pointerId = null;
+	};
+	window.addEventListener('pointerup', finishFromPointer);
+	window.addEventListener('pointercancel', finishFromPointer);
+	dom.addEventListener('lostpointercapture', (event: PointerEvent) => {
+		if (!outsideDrag || event.pointerId !== outsideDrag.id) return;
+		if ((event.buttons & 1) !== 0) return;
+		finishOutsideSelect(event.clientX, event.clientY);
+		pointerId = null;
+	});
+	root.addEventListener('mouseup', (event: MouseEvent) => {
+		if (!outsideDrag || event.button !== 0) return;
+		finishOutsideSelect(event.clientX, event.clientY);
+		pointerId = null;
+	});
 }
 
 function bindClipboard() {
@@ -1577,6 +1919,9 @@ function runCommand(name: string) {
 		math: () => { void insertMath(false); },
 		mathBlock: () => { void insertMath(true); },
 		find: () => openFind(),
+		fullCopy: () => fullCopy(),
+		fullCut: () => fullCut(),
+		fullPaste: () => fullPaste(),
 	};
 	const command = commands[name];
 	if (command) command();
@@ -1701,6 +2046,11 @@ function buildToolbar() {
 		[{ name: 'quote', title: '引用', icon: 'fas fa-quote-left' }],
 		[{ name: 'table', title: '表格', icon: 'fas fa-table' }],
 		[{ name: 'date', title: '日期时间', icon: 'fas fa-calendar-alt' }],
+		[
+			{ name: 'fullCopy', title: '完整复制选区（Ctrl+Shift+C）', icon: 'fas fa-copy' },
+			{ name: 'fullCut', title: '完整剪切选区（Ctrl+Shift+X）', icon: 'fas fa-cut' },
+			{ name: 'fullPaste', title: '粘贴完整复制（Ctrl+Shift+Q）', icon: 'fas fa-paste' },
+		],
 	];
 	const bar = $('toolbar');
 	const row = document.createElement('div');
@@ -2765,6 +3115,8 @@ export function startEditor() {
 		},
 	});
 	bindClipboard();
+	bindFullCopy();
+	bindOutsideDragSelect();
 	try {
 		document.execCommand('enableObjectResizing', false, 'false');
 		document.execCommand('enableInlineTableEditing', false, 'false');
@@ -2793,6 +3145,12 @@ export function startEditor() {
 	if (api && typeof api.onMessage === 'function') {
 		api.onMessage((event: any) => {
 			const message = event && event.message && typeof event.message === 'object' ? event.message : event;
+			if (message && message.type === 'fullCopy') {
+				if (message.action === 'copy') fullCopy();
+				else if (message.action === 'cut') fullCut();
+				else if (message.action === 'paste') fullPaste();
+				return;
+			}
 			if (!message || message.type !== 'note' || typeof message.body !== 'string') return;
 			loadNote(String(message.noteId || ''), message.body, message, message.source === 'selection' ? 'selection' : 'update');
 		});

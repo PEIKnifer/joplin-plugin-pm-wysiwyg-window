@@ -136,6 +136,42 @@ function unwrapSingleParagraph(html) {
 	return trimmed.slice(3, -4);
 }
 
+// 选区切片放在 HTML 上，粘贴时按原节点放回，不再经过 Markdown。
+function embedSlicePayload(html, json) {
+	const payload = encodeURIComponent(JSON.stringify(json));
+	return '<div data-joplin-slice="' + payload + '">' + String(html || '') + '</div>';
+}
+
+function readSlicePayload(html) {
+	const match = String(html || '').match(/\bdata-joplin-slice\s*=\s*"([^"]*)"/i);
+	if (!match) return null;
+	try {
+		const value = JSON.parse(decodeURIComponent(match[1]));
+		if (!value || typeof value !== 'object' || !Array.isArray(value.content)) return null;
+		return value;
+	} catch (_error) {
+		return null;
+	}
+}
+
+// 整段被收成闭合的一个段落时，粘进另一段中间会把那段拆开。
+// 只把这种单独段落打开，多段、标题、列表、表格保持原结构。
+function loneParagraphSlice(payload) {
+	if (!payload || typeof payload !== 'object' || payload.openStart || payload.openEnd) return payload;
+	const content = payload.content;
+	if (!Array.isArray(content) || content.length !== 1) return payload;
+	const only = content[0];
+	if (!only || only.type !== 'paragraph' || !Array.isArray(only.content) || !only.content.length) return payload;
+	return { content: content, openStart: 1, openEnd: 1 };
+}
+
+function withoutSlicePayload(html) {
+	const source = String(html || '');
+	const wrapped = source.match(/^<div\b[^>]*\bdata-joplin-slice\s*=\s*"[^"]*"[^>]*>([\s\S]*)<\/div>$/i);
+	if (wrapped) return wrapped[1];
+	return source.replace(/\s\bdata-joplin-slice\s*=\s*"[^"]*"/ig, '');
+}
+
 module.exports = {
 	plainTextToHtml: plainTextToHtml,
 	htmlDocIsImageOnly: htmlDocIsImageOnly,
@@ -148,4 +184,8 @@ module.exports = {
 	clipboardHtmlFragment: clipboardHtmlFragment,
 	flattenCopiedListHtml: flattenCopiedListHtml,
 	unwrapSingleParagraph: unwrapSingleParagraph,
+	embedSlicePayload: embedSlicePayload,
+	readSlicePayload: readSlicePayload,
+	withoutSlicePayload: withoutSlicePayload,
+	loneParagraphSlice: loneParagraphSlice,
 };

@@ -1,5 +1,5 @@
 import joplin from 'api';
-import { ToolbarButtonLocation } from 'api/types';
+import { MenuItemLocation, ToolbarButtonLocation } from 'api/types';
 import * as fs from 'fs';
 import * as http from 'http';
 import * as https from 'https';
@@ -604,6 +604,53 @@ joplin.plugins.register({
 			'toggleWysiwygWindow',
 			ToolbarButtonLocation.NoteToolbar,
 		);
+
+		const tellEditor = async (action: 'copy' | 'cut' | 'paste') => {
+			let visible = false;
+			for (const handle of handles) {
+				let shown = false;
+				try {
+					shown = await joplin.views.editors.isVisible(handle);
+				} catch (_error) {
+					shown = false;
+				}
+				if (!shown) continue;
+				visible = true;
+				try {
+					await joplin.views.editors.postMessage(handle, { type: 'fullCopy', action: action });
+				} catch (_error) {
+					/* 这一页编辑器没接上 */
+				}
+			}
+			if (!visible) {
+				try {
+					await joplin.views.dialogs.showMessageBox('请先打开所见即所得编辑器，再使用完整复制。');
+				} catch (_error) {
+					/* 对话框打不开时，命令就此停下 */
+				}
+			}
+		};
+		await joplin.commands.register({
+			name: 'wysiwygFullCopy.copy',
+			label: '完整复制: 复制选区',
+			iconName: 'fas fa-copy',
+			execute: async () => { await tellEditor('copy'); },
+		});
+		await joplin.commands.register({
+			name: 'wysiwygFullCopy.cut',
+			label: '完整复制: 剪切选区',
+			iconName: 'fas fa-cut',
+			execute: async () => { await tellEditor('cut'); },
+		});
+		await joplin.commands.register({
+			name: 'wysiwygFullCopy.paste',
+			label: '完整复制: 粘贴到光标',
+			iconName: 'fas fa-paste',
+			execute: async () => { await tellEditor('paste'); },
+		});
+		await joplin.views.menuItems.create('wysiwygFullCopy.menu.copy', 'wysiwygFullCopy.copy', MenuItemLocation.Tools, { accelerator: 'CmdOrCtrl+Shift+C' });
+		await joplin.views.menuItems.create('wysiwygFullCopy.menu.cut', 'wysiwygFullCopy.cut', MenuItemLocation.Tools, { accelerator: 'CmdOrCtrl+Shift+X' });
+		await joplin.views.menuItems.create('wysiwygFullCopy.menu.paste', 'wysiwygFullCopy.paste', MenuItemLocation.Tools, { accelerator: 'CmdOrCtrl+Shift+Q' });
 
 		await joplin.workspace.onNoteSelectionChange(async (event: { value?: string[] }) => {
 			const id = event && Array.isArray(event.value) ? event.value[0] : '';
