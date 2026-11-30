@@ -193,11 +193,16 @@ function onFrameDown(event: PointerEvent) {
 		if (size.width === Math.round(startW) && size.height === Math.round(startH)) return;
 		const node = view.state.doc.nodeAt(pos);
 		if (!node) return;
-		view.dispatch(view.state.tr.setNodeMarkup(pos, undefined, {
+		// 图片是叶子。改宽高会把整颗节点换掉，原来的图片选区被记成「删掉了」，
+		// 光标落到旁边的文字上，手柄跟着消失。写完尺寸后把选区放回这张图。
+		const tr = view.state.tr.setNodeMarkup(pos, undefined, {
 			...node.attrs,
 			width: size.width,
 			height: size.height,
-		}).setMeta('image-keep', true));
+		});
+		tr.setSelection(NodeSelection.create(tr.doc, pos));
+		tr.setMeta('image-keep', true);
+		view.dispatch(tr);
 		syncImageSelection(view);
 	};
 	window.addEventListener('pointermove', move);

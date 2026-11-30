@@ -43,6 +43,7 @@ const {
 	loneParagraphSlice,
 } = require('./paste');
 const { dragEdge, sameVisualLine, caretAboveImage, imageBlankTop, wheelScrollDelta } = require('./pointerPlace');
+const { remapFindMatches } = require('./findMatches');
 const { buildResourceNodes } = require('./resourceInsert');
 const { itemIdFromHref } = require('../mediaMenu');
 
@@ -618,6 +619,8 @@ function stateFromHtml(html: string): EditorState {
 
 function focusEditingSurface() {
 	if (!editor || !editor.view) return;
+	const overlay = document.getElementById('overlay');
+	if (overlay && !overlay.hidden) return;
 	window.focus();
 	editor.view.focus();
 }
@@ -724,6 +727,7 @@ function showState(nextId: string, body: string, state: EditorState, scrollTop: 
 		setStatus('已打开。改一个字也会按官方规则重印整篇再保存。');
 		syncToolbar();
 		syncImageSelection(editor.view);
+		reapplyOpenFind();
 	} finally {
 		applying = false;
 	}
@@ -848,7 +852,7 @@ function collectMatches(query: string, locked?: { from: number; to: number } | n
 	});
 }
 
-function paintFind(announceMiss?: boolean) {
+function paintFind(announceMiss?: boolean, moveView = true) {
 	editor.view.dispatch(editor.state.tr.setMeta(findKey, {
 		matches: matches.map((match) => ({ from: match.from, to: match.to })),
 		index: matchIndex,
@@ -861,6 +865,7 @@ function paintFind(announceMiss?: boolean) {
 		return;
 	}
 	setStatus('第 ' + (matchIndex + 1) + ' / ' + matches.length + ' 处');
+	if (!moveView) return;
 	const match = matches[matchIndex];
 	try {
 		const coords = editor.view.coordsAtPos(match.from);
@@ -925,6 +930,30 @@ function clearFindPaint() {
 	editor.view.dispatch(editor.state.tr.setMeta(findKey, { matches: [], index: -1 }));
 }
 
+function findMatchCase(): boolean {
+	const input = document.getElementById('find-case') as HTMLInputElement | null;
+	return Boolean(input && input.checked);
+}
+
+function findWholeWord(): boolean {
+	const input = document.getElementById('find-word') as HTMLInputElement | null;
+	return Boolean(input && input.checked);
+}
+
+function reapplyOpenFind() {
+	const bar = document.getElementById('findbar');
+	if (!bar || bar.hidden || !editor) return;
+	const input = document.getElementById('find-q') as HTMLInputElement | null;
+	const query = input ? input.value : '';
+	if (!query) return;
+	collectMatches(query);
+	armedQuery = query;
+	const origin = editor.state.selection.from;
+	const index = matches.findIndex((match) => match.to > origin);
+	matchIndex = index < 0 ? 0 : index;
+	paintFind(true, false);
+}
+
 function stepFind(forward: boolean) {
 	const input = $('find-q') as HTMLInputElement;
 	const query = input.value;
@@ -934,7 +963,7 @@ function stepFind(forward: boolean) {
 		input.focus();
 		return;
 	}
-	if (query !== armedQuery) {
+	if (query !== armedQuery || !matches.length) {
 		collectMatches(query);
 		armedQuery = query;
 		const origin = editor.state.selection.from;
@@ -1016,7 +1045,27 @@ function closeFind() {
 	editor.view.focus();
 }
 
+let askResolve: ((value: string | null) => void) | null = null;
+let askEscape: ((event: KeyboardEvent) => void) | null = null;
+
+function releaseAskEscape() {
+	if (!askEscape) return;
+	document.removeEventListener('keydown', askEscape, true);
+	askEscape = null;
+}
+
+function settleAsk(value: string | null) {
+	const resolve = askResolve;
+	askResolve = null;
+	releaseAskEscape();
+	const overlay = $('overlay');
+	overlay.hidden = true;
+	overlay.innerHTML = '';
+	if (resolve) resolve(value);
+}
+
 function ask(title: string, initial: string): Promise<string | null> {
+	if (askResolve) settleAsk(null);
 	const overlay = $('overlay');
 	overlay.hidden = false;
 	overlay.innerHTML = '';
@@ -1039,17 +1088,19 @@ function ask(title: string, initial: string): Promise<string | null> {
 	overlay.appendChild(box);
 	input.focus();
 	return new Promise((resolve) => {
-		const finish = (value: string | null) => {
-			overlay.hidden = true;
-			overlay.innerHTML = '';
-			resolve(value);
-		};
-		ok.addEventListener('click', () => finish(input.value));
-		cancel.addEventListener('click', () => finish(null));
+		askResolve = resolve;
+		ok.addEventListener('click', () => settleAsk(input.value));
+		cancel.addEventListener('click', () => settleAsk(null));
 		input.addEventListener('keydown', (event) => {
-			if (event.key === 'Enter') finish(input.value);
-			if (event.key === 'Escape') finish(null);
+			if (event.key === 'Enter') settleAsk(input.value);
 		});
+		askEscape = (event: KeyboardEvent) => {
+			if (event.key !== 'Escape' || event.shiftKey || event.altKey || event.ctrlKey || event.metaKey || event.isComposing) return;
+			event.preventDefault();
+			event.stopPropagation();
+			settleAsk(null);
+		};
+		document.addEventListener('keydown', askEscape, true);
 	});
 }
 
@@ -1298,7 +1349,11 @@ async function insertLink() {
 	url.focus();
 	const started = noteId;
 	await new Promise<void>((resolve) => {
+		let settled = false;
 		const finish = (save: boolean) => {
+			if (settled) return;
+			settled = true;
+			releaseLinkDialogEscape();
 			overlay.hidden = true;
 			overlay.innerHTML = '';
 			if (save && started === noteId) {
@@ -1331,8 +1386,14 @@ async function insertLink() {
 		cancel.addEventListener('click', () => finish(false));
 		box.addEventListener('keydown', (event) => {
 			if (event.key === 'Enter') finish(true);
-			if (event.key === 'Escape') finish(false);
 		});
+		linkDialogEscape = (event: KeyboardEvent) => {
+			if (event.key !== 'Escape' || event.shiftKey || event.altKey || event.ctrlKey || event.metaKey || event.isComposing) return;
+			event.preventDefault();
+			event.stopPropagation();
+			finish(false);
+		};
+		document.addEventListener('keydown', linkDialogEscape, true);
 	});
 }
 
@@ -1393,15 +1454,43 @@ function fenceMarkdown(language: string, content: string, inlineMath: boolean): 
 	return '\n```' + language + '\n' + content + '\n```\n';
 }
 
+let linkDialogEscape: ((event: KeyboardEvent) => void) | null = null;
+
+function releaseLinkDialogEscape() {
+	if (!linkDialogEscape) return;
+	document.removeEventListener('keydown', linkDialogEscape, true);
+	linkDialogEscape = null;
+}
+
 function closeOverlay() {
-	const overlay = $('overlay');
-	overlay.hidden = true;
-	overlay.innerHTML = '';
+	releaseLinkDialogEscape();
+	releaseCodeDialogEscape();
+	releaseTablePickerEscape();
+	if (askResolve) settleAsk(null);
+	else {
+		const overlay = $('overlay');
+		overlay.hidden = true;
+		overlay.innerHTML = '';
+	}
 	closeColorMenu();
+}
+
+let codeDialogEscape: ((event: KeyboardEvent) => void) | null = null;
+
+function releaseCodeDialogEscape() {
+	if (!codeDialogEscape) return;
+	document.removeEventListener('keydown', codeDialogEscape, true);
+	codeDialogEscape = null;
+}
+
+function closeCodeDialog() {
+	releaseCodeDialogEscape();
+	closeOverlay();
 }
 
 function openCodeDialog(language: string, content: string, lockLanguage: boolean, replace: { from: number; to: number } | null, inlineMath: boolean) {
 	const started = noteId;
+	releaseCodeDialogEscape();
 	const overlay = $('overlay');
 	overlay.hidden = false;
 	overlay.innerHTML = '';
@@ -1418,55 +1507,68 @@ function openCodeDialog(language: string, content: string, lockLanguage: boolean
 	area.className = 'code-area';
 	area.value = content;
 	area.addEventListener('keydown', (event) => {
-		if (event.key === 'Tab') {
-			event.preventDefault();
-			const start = area.selectionStart;
-			const end = area.selectionEnd;
-			const value = area.value;
-			if (start === end) {
-				if (event.shiftKey) {
-					const lineStart = value.lastIndexOf('\n', Math.max(0, start - 1)) + 1;
-					const lead = value.slice(lineStart, start);
-					const remove = lead.endsWith('\t') ? 1 : (lead.match(/ {1,4}$/) || [''])[0].length;
-					if (remove) {
-						area.value = value.slice(0, start - remove) + value.slice(start);
-						area.selectionStart = start - remove;
-						area.selectionEnd = start - remove;
-					}
-				} else {
-					area.value = value.slice(0, start) + '\t' + value.slice(end);
-					area.selectionStart = start + 1;
-					area.selectionEnd = start + 1;
+		if (event.key !== 'Tab') return;
+		event.preventDefault();
+		const start = area.selectionStart;
+		const end = area.selectionEnd;
+		const value = area.value;
+		if (start === end) {
+			if (event.shiftKey) {
+				const lineStart = value.lastIndexOf('\n', Math.max(0, start - 1)) + 1;
+				const lead = value.slice(lineStart, start);
+				const remove = lead.endsWith('\t') ? 1 : (lead.match(/ {1,4}$/) || [''])[0].length;
+				if (remove) {
+					area.value = value.slice(0, start - remove) + value.slice(start);
+					area.selectionStart = start - remove;
+					area.selectionEnd = start - remove;
 				}
-				return;
+			} else {
+				area.value = value.slice(0, start) + '\t' + value.slice(end);
+				area.selectionStart = start + 1;
+				area.selectionEnd = start + 1;
 			}
-			const lineStart = value.lastIndexOf('\n', Math.max(0, start - 1)) + 1;
-			const lines = value.slice(lineStart, end).split('\n');
-			const indented = lines.map((line) => (event.shiftKey ? line.replace(/^(?:\t| {1,4})/, '') : '\t' + line)).join('\n');
-			area.value = value.slice(0, lineStart) + indented + value.slice(end);
-			area.selectionStart = lineStart;
-			area.selectionEnd = lineStart + indented.length;
+			return;
 		}
-		if (event.key === 'Escape') closeOverlay();
+		const lineStart = value.lastIndexOf('\n', Math.max(0, start - 1)) + 1;
+		const lines = value.slice(lineStart, end).split('\n');
+		const indented = lines.map((line) => (event.shiftKey ? line.replace(/^(?:\t| {1,4})/, '') : '\t' + line)).join('\n');
+		area.value = value.slice(0, lineStart) + indented + value.slice(end);
+		area.selectionStart = lineStart;
+		area.selectionEnd = lineStart + indented.length;
 	});
 	const row = document.createElement('div');
 	row.className = 'dialog-row';
 	const ok = document.createElement('button');
 	ok.type = 'button';
 	ok.textContent = 'OK';
-	row.appendChild(ok);
+	const cancel = document.createElement('button');
+	cancel.type = 'button';
+	cancel.textContent = '取消';
+	row.append(ok, cancel);
 	box.append(heading, label, languageInput, area, row);
 	overlay.appendChild(box);
+	const onEscape = (event: KeyboardEvent) => {
+		if (event.key !== 'Escape' || event.shiftKey || event.altKey || event.ctrlKey || event.metaKey) return;
+		event.preventDefault();
+		event.stopPropagation();
+		closeCodeDialog();
+	};
+	codeDialogEscape = onEscape;
+	document.addEventListener('keydown', onEscape, true);
+	overlay.addEventListener('mousedown', (event) => {
+		if (event.target === overlay) closeCodeDialog();
+	});
+	cancel.addEventListener('click', () => closeCodeDialog());
 	area.focus();
 	ok.addEventListener('click', () => {
 		if (started !== noteId) {
-			closeOverlay();
+			closeCodeDialog();
 			return;
 		}
-		const language = languageInput.value;
-		const content = area.value;
-		const markdown = fenceMarkdown(language.trim() === 'katex' ? 'katex' : language, content, inlineMath);
-		closeOverlay();
+		const nextLanguage = languageInput.value;
+		const nextContent = area.value;
+		const markdown = fenceMarkdown(nextLanguage.trim() === 'katex' ? 'katex' : nextLanguage, nextContent, inlineMath);
+		closeCodeDialog();
 		if (replace) {
 			editor.chain().focus().insertContentAt(replace, markdownToHtml(markdown)).run();
 			return;
@@ -1475,7 +1577,16 @@ function openCodeDialog(language: string, content: string, lockLanguage: boolean
 	});
 }
 
+let tablePickerEscape: ((event: KeyboardEvent) => void) | null = null;
+
+function releaseTablePickerEscape() {
+	if (!tablePickerEscape) return;
+	document.removeEventListener('keydown', tablePickerEscape, true);
+	tablePickerEscape = null;
+}
+
 function openTablePicker() {
+	releaseTablePickerEscape();
 	const overlay = $('overlay');
 	overlay.hidden = false;
 	overlay.innerHTML = '';
@@ -1501,6 +1612,7 @@ function openTablePicker() {
 				});
 			});
 			cell.addEventListener('click', () => {
+				releaseTablePickerEscape();
 				closeOverlay();
 				editor.chain().focus().insertTable({ rows: row, cols: column, withHeaderRow: true }).run();
 			});
@@ -1508,19 +1620,22 @@ function openTablePicker() {
 			grid.appendChild(cell);
 		}
 	}
-	box.append(heading, grid);
+	const row = document.createElement('div');
+	row.className = 'dialog-row';
+	const cancel = document.createElement('button');
+	cancel.type = 'button';
+	cancel.textContent = '取消';
+	cancel.addEventListener('click', () => closeOverlay());
+	row.appendChild(cancel);
+	box.append(heading, grid, row);
 	overlay.appendChild(box);
-	const onKey = (event: KeyboardEvent) => {
-		if (event.key !== 'Escape') return;
-		document.removeEventListener('keydown', onKey);
+	tablePickerEscape = (event: KeyboardEvent) => {
+		if (event.key !== 'Escape' || event.shiftKey || event.altKey || event.ctrlKey || event.metaKey || event.isComposing) return;
+		event.preventDefault();
+		event.stopPropagation();
 		closeOverlay();
 	};
-	document.addEventListener('keydown', onKey);
-	cells.forEach((cell) => {
-		cell.addEventListener('click', () => {
-			document.removeEventListener('keydown', onKey);
-		});
-	});
+	document.addEventListener('keydown', tablePickerEscape, true);
 }
 
 async function insertDateTime() {
@@ -2343,7 +2458,15 @@ function openColorMenu(anchor: HTMLElement, apply: (hex: string) => void, clear:
 		closeColorMenu();
 		custom();
 	});
-	colorMenu.append(remove, customButton);
+	const cancel = document.createElement('button');
+	cancel.type = 'button';
+	cancel.className = 'menu-text';
+	cancel.textContent = '取消';
+	cancel.addEventListener('click', (event) => {
+		event.stopPropagation();
+		closeColorMenu();
+	});
+	colorMenu.append(remove, customButton, cancel);
 	const rect = anchor.getBoundingClientRect();
 	colorMenu.style.left = Math.max(8, rect.left) + 'px';
 	colorMenu.style.top = rect.bottom + 2 + 'px';
@@ -2409,6 +2532,13 @@ function buildToolbar() {
 	const overflow = document.createElement('div');
 	overflow.id = 'toolbar-overflow';
 	overflow.hidden = true;
+	const overflowCancel = document.createElement('button');
+	overflowCancel.id = 'toolbar-overflow-cancel';
+	overflowCancel.type = 'button';
+	overflowCancel.textContent = '取消';
+	overflowCancel.addEventListener('click', () => {
+		overflow.hidden = true;
+	});
 	row.append(main, more);
 	bar.append(row, overflow);
 	more.addEventListener('click', () => {
@@ -2514,6 +2644,7 @@ function buildToolbar() {
 			const parent = index < cut ? main : overflow;
 			if (group.parentElement !== parent) parent.appendChild(group);
 		});
+		overflow.appendChild(overflowCancel);
 	};
 	let layoutQueued = false;
 	const queueLayout = () => {
@@ -2611,6 +2742,17 @@ function bindFind() {
 		const menu = document.getElementById('find-option-menu');
 		if (menu) menu.hidden = !menu.hidden;
 	});
+	const optionMenu = document.getElementById('find-option-menu');
+	if (optionMenu && !document.getElementById('find-option-cancel')) {
+		const optionCancel = document.createElement('button');
+		optionCancel.id = 'find-option-cancel';
+		optionCancel.type = 'button';
+		optionCancel.textContent = '取消';
+		optionCancel.addEventListener('click', () => {
+			optionMenu.hidden = true;
+		});
+		optionMenu.appendChild(optionCancel);
+	}
 	$('find-prev').addEventListener('click', () => stepFind(false));
 	$('find-next').addEventListener('click', () => stepFind(true));
 	$('replace-one').addEventListener('click', () => {
@@ -3315,7 +3457,35 @@ function officialPatterns(): Plugin {
 	});
 }
 
+function bindDismissEscape() {
+	document.addEventListener('keydown', (event) => {
+		if (event.key !== 'Escape' || event.shiftKey || event.altKey || event.ctrlKey || event.metaKey || event.isComposing) return;
+		const overlay = document.getElementById('overlay');
+		if (overlay && !overlay.hidden) return;
+		const overflow = document.getElementById('toolbar-overflow');
+		if (overflow && !overflow.hidden) {
+			event.preventDefault();
+			event.stopPropagation();
+			overflow.hidden = true;
+			return;
+		}
+		if (colorMenu && !colorMenu.hidden) {
+			event.preventDefault();
+			event.stopPropagation();
+			closeColorMenu();
+			return;
+		}
+		const options = document.getElementById('find-option-menu');
+		if (options && !options.hidden) {
+			event.preventDefault();
+			event.stopPropagation();
+			options.hidden = true;
+		}
+	}, true);
+}
+
 export function startEditor() {
+	bindDismissEscape();
 	buildToolbar();
 	bindFind();
 	bindFiles();
@@ -3366,8 +3536,19 @@ export function startEditor() {
 						apply(tr, value) {
 							const meta = tr.getMeta(findKey);
 							if (meta) return meta;
-							if (tr.docChanged) return { matches: [], index: -1 };
-							return value;
+							if (!tr.docChanged) return value;
+							if (!armedQuery || !value.matches || !value.matches.length) return { matches: [], index: -1 };
+							const next = remapFindMatches(tr.doc, tr.mapping, value.matches, value.index, armedQuery, {
+								matchCase: findMatchCase(),
+								wholeWord: findWholeWord(),
+								scope: findScope,
+								wordEdge: wordEdge,
+							});
+							matches = next.matches;
+							matchIndex = next.matches.length ? next.index : 0;
+							findScope = next.scope;
+							matchDoc = tr.doc;
+							return { matches: next.matches, index: next.matches.length ? next.index : -1 };
 						},
 					},
 					props: {
@@ -3470,8 +3651,10 @@ export function startEditor() {
 	}
 	editor.on('update', () => {
 		if (applying) return;
-		armedQuery = '';
 		scheduleSave();
+		const bar = document.getElementById('findbar');
+		if (!bar || bar.hidden || !armedQuery) return;
+		syncFindButtons();
 	});
 	editor.on('update', () => {
 		paintTableChrome(editor.view);
