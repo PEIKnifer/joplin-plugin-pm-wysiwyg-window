@@ -9,9 +9,9 @@ Joplin 桌面端插件。笔记工具栏上的按钮把当前笔记切到这套�
 | 项 | 值 |
 | --- | --- |
 | 插件 ID | `com.yuzx.wysiwyg-window` |
-| npm 包名 | `joplin-plugin-wysiwyg-window` |
+| npm 包名 | `joplin-plugin-pm-wysiwyg-window` |
 | 名称 | 所见即所得窗口 |
-| 版本 | 1.0.3 |
+| 版本 | 1.0.4 |
 | 平台 | 仅桌面端 |
 | 清单最低版本 | Joplin 3.7 |
 | 许可 | MIT |
