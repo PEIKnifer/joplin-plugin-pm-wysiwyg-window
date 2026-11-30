@@ -425,10 +425,20 @@ export const LazyImage = Image.extend({
 				const tr = editor.view.state.tr.setSelection(NodeSelection.create(editor.view.state.doc, pos));
 				tr.setMeta('pointer', true);
 				editor.view.dispatch(tr);
-				if (scroller) {
-					scroller.scrollTop = top;
-					scroller.scrollLeft = left;
-				}
+				// preventDefault 之后，ProseMirror 认为这次点击不属于编辑区，不会从搜索框把焦点拿过来。
+				// 不拿过来的话，左右方向键仍停在搜索框里，到不了图片两侧。
+				const focusEditor = () => {
+					editor.view.focus();
+					if (!scroller) return;
+					if (scroller.scrollTop !== top) scroller.scrollTop = top;
+					if (scroller.scrollLeft !== left) scroller.scrollLeft = left;
+				};
+				focusEditor();
+				window.addEventListener('mouseup', function onUp(up: MouseEvent) {
+					if (up.button !== 0) return;
+					window.removeEventListener('mouseup', onUp, true);
+					focusEditor();
+				}, true);
 				slot.removeAttribute('draggable');
 				syncImageSelection(editor.view);
 			});
