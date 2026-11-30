@@ -405,16 +405,29 @@ export const LazyImage = Image.extend({
 				});
 			};
 
+			const rememberSrc = () => {
+				slot.dataset.resourceSrc = String(current.attrs.src || '');
+			};
 			slot.addEventListener('mousedown', (event) => {
+				if (event.button !== 0) return;
 				if (resizing) return;
 				const pos = getPos();
 				if (typeof pos !== 'number') return;
 				event.preventDefault();
+				const scroller = document.getElementById('editor');
+				const top = scroller ? scroller.scrollTop : 0;
+				const left = scroller ? scroller.scrollLeft : 0;
 				const tr = editor.view.state.tr.setSelection(NodeSelection.create(editor.view.state.doc, pos));
 				tr.setMeta('pointer', true);
 				editor.view.dispatch(tr);
+				if (scroller) {
+					scroller.scrollTop = top;
+					scroller.scrollLeft = left;
+				}
+				slot.removeAttribute('draggable');
 				syncImageSelection(editor.view);
 			});
+			rememberSrc();
 			applyBox();
 			let near = false;
 			const observer = new IntersectionObserver((entries) => {
@@ -432,10 +445,19 @@ export const LazyImage = Image.extend({
 				dom: slot,
 				stopEvent() { return resizing; },
 				ignoreMutation() { return true; },
+				selectNode() {
+					slot.classList.add('ProseMirror-selectednode');
+					slot.removeAttribute('draggable');
+				},
+				deselectNode() {
+					slot.classList.remove('ProseMirror-selectednode');
+					slot.removeAttribute('draggable');
+				},
 				update(updated: any) {
 					if (updated.type.name !== 'image') return false;
 					const sameSrc = updated.attrs.src === current.attrs.src;
 					current = updated;
+					rememberSrc();
 					if (!sameSrc) {
 						naturalW = 0;
 						naturalH = 0;

@@ -795,3 +795,39 @@ img.ProseMirror-separator {
 .note-list button {
 	text-align: left;
 }
+
+#media-menu {
+	position: fixed;
+	z-index: 40;
+	min-width: 180px;
+	margin: 0;
+	padding: 4px 0;
+	background: var(--joplin-background-color, #ffffff);
+	color: var(--joplin-color, #32373F);
+	border: 1px solid var(--joplin-divider-color, #dddddd);
+	border-radius: 4px;
+	box-shadow: 0 8px 24px var(--joplin-shadow-color, rgba(0, 0, 0, 0.15));
+}
+
+#media-menu button {
+	display: block;
+	width: 100%;
+	margin: 0;
+	padding: 4px 16px;
+	border: 0;
+	background: transparent;
+	color: inherit;
+	text-align: left;
+	font: inherit;
+	cursor: default;
+}
+
+#media-menu button:hover {
+	background: var(--joplin-background-color-hover, #cde4ff);
+}
+
+#media-menu .media-menu-sep {
+	height: 1px;
+	margin: 4px 0;
+	background: var(--joplin-divider-color, #dddddd);
+}

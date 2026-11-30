@@ -42,6 +42,9 @@ const {
 	withoutSlicePayload,
 	loneParagraphSlice,
 } = require('./paste');
+const { dragEdge, sameVisualLine, caretAboveImage, imageBlankTop, wheelScrollDelta } = require('./pointerPlace');
+const { buildResourceNodes } = require('./resourceInsert');
+const { itemIdFromHref } = require('../mediaMenu');
 
 const JoplinCode = Code.extend({
 	renderHTML({ HTMLAttributes }) {
@@ -1075,12 +1078,6 @@ function sniffBase64(base64: string): string {
 	return '';
 }
 
-function markdownForResource(file: File, id: string, mime: string): string {
-	const title = escapeTitle(file.name || '');
-	if (mime.indexOf('image/') === 0) return '![' + title + '](:/' + id + ')';
-	return '[' + (title || '附件') + '](:/' + id + ')';
-}
-
 function insertMarkdown(markdown: string) {
 	let html = markdownToHtml(markdown);
 	if (markdown.trim().indexOf('\n') < 0) html = unwrapSingleParagraph(html);
@@ -1114,8 +1111,34 @@ function insertCopiedSlice(payload: any): boolean {
 	}
 }
 
+function insertReadyResources(items: Array<{ name: string; id: string; image: boolean }>) {
+	if (!editor || !items.length) return;
+	const schema = editor.schema;
+	const nodes = buildResourceNodes(schema, items.map((item) => ({
+		name: item.name,
+		src: ':/' + item.id,
+		image: item.image,
+	})));
+	if (!nodes.length) return;
+	const view = editor.view;
+	const { from, to } = view.state.selection;
+	let tr;
+	try {
+		tr = view.state.tr.replaceWith(from, to, nodes);
+	} catch (_error) {
+		try {
+			tr = view.state.tr.replaceWith(from, to, schema.nodes.paragraph.create(null, nodes));
+		} catch (_failed) {
+			setStatus('这里插不进图片。');
+			return;
+		}
+	}
+	view.dispatch(tr.scrollIntoView());
+	view.focus();
+}
+
 async function insertFiles(files: ArrayLike<File>, started: string = noteId) {
-	const lines = [];
+	const ready: Array<{ name: string; id: string; image: boolean }> = [];
 	for (let i = 0; i < files.length; i += 1) {
 		if (noteId !== started) return;
 		const file = files[i];
@@ -1128,10 +1151,10 @@ async function insertFiles(files: ArrayLike<File>, started: string = noteId) {
 			setStatus(created && created.error ? created.error : '附件没有写进笔记。');
 			continue;
 		}
-		lines.push(markdownForResource(file, created.id, mime));
+		ready.push({ name: file.name || '', id: created.id, image: mime.indexOf('image/') === 0 });
 	}
-	if (noteId !== started || !lines.length || !editor) return;
-	insertMarkdown(lines.join('\n'));
+	if (noteId !== started || !ready.length || !editor) return;
+	insertReadyResources(ready);
 }
 
 function fileLooksImage(file: File): boolean {
@@ -1609,27 +1632,26 @@ function bindFullCopy() {
 	}, true);
 }
 
-// ProseMirror 的 posAtCoords 在编辑区矩形外返回 null，MouseDown.move 就停手。
-// 行首行末贴着边缘，按住稍微一偏就出框。按住期间把窗外坐标夹回可见边缘再选：
-// 左边是这一行行首，右边是这一行行末；上下滚动，让新行继续经过指针。
-let outsideDrag: { id: number; x: number; y: number; raf: number } | null = null;
+// 按住框选时，ProseMirror 在编辑窗口外拿不到坐标就会停。
+// 只有指针离开 #editor 这个窗口，或者拖到窗口的顶边、底边，才接着选并滚动。
+// 窗口内部按住，包括图片堆里，不能自己往下滚。
+// 按下就捕获指针。贴边每帧只滚 1 像素，出了窗口每帧 2 像素。按住期间拦住 scrollIntoView。
+// 按住时滚轮自己滚 #editor。指针在不在这一页里都一样。这个位置不被贴边的钉回盖掉。
+// 拖到笔记列表后，滚轮由主窗口转回来。buttonHeldInEditor 只在左键真正松开时清掉。
+let outsideDrag: { id: number; x: number; y: number; raf: number; engaged: boolean } | null = null;
+let dragScroll: number | null = null;
+let buttonHeldInEditor = false;
 
-function visibleEditorBox(): { left: number; top: number; right: number; bottom: number } | null {
-	if (!editor || !editor.view) return null;
-	const dom = editor.view.dom.getBoundingClientRect();
+function editorPort(): { left: number; top: number; right: number; bottom: number } | null {
 	const port = $('editor').getBoundingClientRect();
-	const left = Math.max(dom.left, port.left);
-	const right = Math.min(dom.right, port.right);
-	const top = Math.max(dom.top, port.top);
-	const bottom = Math.min(dom.bottom, port.bottom);
-	if (right - left < 4 || bottom - top < 4) return null;
-	return { left, right, top, bottom };
+	if (port.right - port.left < 4 || port.bottom - port.top < 4) return null;
+	return { left: port.left, top: port.top, right: port.right, bottom: port.bottom };
 }
 
-function pointerIsOutside(x: number, y: number): boolean {
-	const box = visibleEditorBox();
-	if (!box) return false;
-	return x < box.left - 1 || x > box.right + 1 || y < box.top - 1 || y > box.bottom + 1;
+function suppressSelectionScroll(): boolean {
+	// 按住的整段时间都拦住 ProseMirror 的 scrollIntoView。
+	// 选区落在比窗口高的图片行上时，它会把整行顶对齐到窗口顶，一次翻出几十行。
+	return Boolean(outsideDrag);
 }
 
 function selectionMouseDown(): {
@@ -1661,8 +1683,7 @@ function lineBoundary(view: { state: { doc: { content: { size: number } } }; coo
 		} catch (_error) {
 			break;
 		}
-		const sameLine = coords.bottom > prev.top + 1 && coords.top < prev.bottom - 1;
-		if (!sameLine) break;
+		if (!sameVisualLine(prev, coords)) break;
 		if (dir > 0 && coords.left + 1 < prev.left) break;
 		if (dir < 0 && coords.right - 1 > prev.right) break;
 		edge = next;
@@ -1671,23 +1692,25 @@ function lineBoundary(view: { state: { doc: { content: { size: number } } }; coo
 	return edge;
 }
 
-function extendOutsideSelection(x: number, y: number, allowScroll: boolean): boolean {
-	const mouseDown = selectionMouseDown();
-	if (!mouseDown || mouseDown.mightDrag || !editor || !editor.view) return false;
-	mouseDown.didMove = true;
+function ownDragScroll(top: number) {
 	const scroller = $('editor');
-	const before = scroller.scrollTop;
-	let box = visibleEditorBox();
-	if (!box) return false;
-	let scrolled = false;
-	if (allowScroll) {
-		let dy = 0;
-		if (y < box.top) dy = Math.max(y - box.top, -16);
-		else if (y > box.bottom) dy = Math.min(y - box.bottom, 16);
-		if (dy) scroller.scrollTop += dy;
-		scrolled = scroller.scrollTop !== before;
-		box = visibleEditorBox() || box;
-	}
+	const max = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+	const next = Math.max(0, Math.min(max, top));
+	dragScroll = next;
+	if (scroller.scrollTop !== next) scroller.scrollTop = next;
+}
+
+function pinDragScroll() {
+	if (dragScroll == null) return;
+	const scroller = $('editor');
+	if (scroller.scrollTop !== dragScroll) scroller.scrollTop = dragScroll;
+}
+
+function syncDragSelection(x: number, y: number) {
+	const mouseDown = selectionMouseDown();
+	if (!mouseDown || mouseDown.mightDrag || !editor || !editor.view) return;
+	const box = editorPort();
+	if (!box) return;
 	const view = editor.view;
 	let found: { pos: number } | null = null;
 	for (let inset = 1; inset <= 12 && !found; inset += 3) {
@@ -1695,7 +1718,10 @@ function extendOutsideSelection(x: number, y: number, allowScroll: boolean): boo
 		const cy = Math.min(box.bottom - inset, Math.max(box.top + inset, y));
 		found = view.posAtCoords({ left: cx, top: cy });
 	}
-	if (!found) return scrolled;
+	if (!found) {
+		pinDragScroll();
+		return;
+	}
 	let head = found.pos;
 	if (x < box.left) head = lineBoundary(view, head, -1);
 	else if (x > box.right) head = lineBoundary(view, head, 1);
@@ -1711,13 +1737,57 @@ function extendOutsideSelection(x: number, y: number, allowScroll: boolean): boo
 	try {
 		selection = TextSelection.between(doc.resolve(anchorPos), doc.resolve(head));
 	} catch (_error) {
-		return scrolled;
+		pinDragScroll();
+		return;
 	}
 	mouseDown.lastPos = head;
 	if (!selection.eq(view.state.selection)) {
 		view.dispatch(view.state.tr.setSelection(selection).setMeta('pointer', true));
 	}
-	return scrolled;
+	pinDragScroll();
+	queueMicrotask(pinDragScroll);
+}
+
+function extendOutsideSelection(x: number, y: number, allowScroll: boolean): boolean {
+	const mouseDown = selectionMouseDown();
+	if (!mouseDown || mouseDown.mightDrag || !editor || !editor.view) return false;
+	const edge = dragEdge(editorPort(), x, y);
+	if (!edge.active) return false;
+	mouseDown.didMove = true;
+	const before = dragScroll;
+	if (allowScroll && edge.scroll && dragScroll != null) ownDragScroll(dragScroll + edge.scroll);
+	syncDragSelection(x, y);
+	return dragScroll !== before;
+}
+
+function releaseEditorHold() {
+	if (!buttonHeldInEditor) return;
+	buttonHeldInEditor = false;
+	void post({ type: 'dragHold', down: false }).catch(() => undefined);
+}
+
+function applyHeldWheel(deltaY: number, deltaMode: number) {
+	const scroller = $('editor');
+	if (!scroller) return;
+	if (dragScroll == null) dragScroll = scroller.scrollTop;
+	const line = parseFloat(window.getComputedStyle(scroller).lineHeight);
+	const dy = wheelScrollDelta(deltaY, deltaMode, Number.isFinite(line) ? line : 24, scroller.clientHeight);
+	if (!dy) return;
+	ownDragScroll(dragScroll + dy);
+	if (!outsideDrag) return;
+	const mouseDown = selectionMouseDown();
+	if (!mouseDown || mouseDown.mightDrag) return;
+	mouseDown.didMove = true;
+	syncDragSelection(outsideDrag.x, outsideDrag.y);
+}
+
+function scrollByWheel(event: WheelEvent) {
+	if (!outsideDrag || dragScroll == null) return;
+	if (event.ctrlKey || event.metaKey) return;
+	if (!event.deltaY) return;
+	if (event.cancelable) event.preventDefault();
+	event.stopPropagation();
+	applyHeldWheel(event.deltaY, event.deltaMode);
 }
 
 function cancelOutsideRaf() {
@@ -1727,13 +1797,14 @@ function cancelOutsideRaf() {
 }
 
 function tickOutsideSelect() {
-	if (!outsideDrag) return;
+	if (!outsideDrag || !outsideDrag.engaged) return;
 	outsideDrag.raf = 0;
 	const mouseDown = selectionMouseDown();
 	if (!mouseDown || mouseDown.mightDrag) return;
-	if (!pointerIsOutside(outsideDrag.x, outsideDrag.y)) return;
+	const edge = dragEdge(editorPort(), outsideDrag.x, outsideDrag.y);
+	if (!edge.active || !edge.scroll) return;
 	const more = extendOutsideSelection(outsideDrag.x, outsideDrag.y, true);
-	if (more && outsideDrag) outsideDrag.raf = window.requestAnimationFrame(tickOutsideSelect);
+	if (more && outsideDrag && outsideDrag.engaged) outsideDrag.raf = window.requestAnimationFrame(tickOutsideSelect);
 }
 
 function scheduleOutsideTick() {
@@ -1741,44 +1812,142 @@ function scheduleOutsideTick() {
 	outsideDrag.raf = window.requestAnimationFrame(tickOutsideSelect);
 }
 
-function finishOutsideSelect(x: number, y: number) {
+function finishOutsideSelect(x: number, y: number, released: boolean) {
 	const current = outsideDrag;
-	if (!current) return;
+	if (!current) {
+		if (released) releaseEditorHold();
+		return;
+	}
+	dragScroll = null;
 	cancelOutsideRaf();
-	outsideDrag = null;
 	const dom = editor && editor.view ? editor.view.dom as HTMLElement : null;
 	if (dom) {
 		try { dom.releasePointerCapture(current.id); } catch (_error) { /* 松开时捕获已经结束 */ }
 	}
 	const mouseDown = selectionMouseDown();
-	if (mouseDown && pointerIsOutside(x, y)) mouseDown.done();
+	if (mouseDown && current.engaged && dragEdge(editorPort(), x, y).active) mouseDown.done();
+	// 松手后的 mouseup 还会再请求滚到选区。等它走完再清，窗口内的点击才不会被补一脚滑走。
+	queueMicrotask(() => {
+		if (outsideDrag === current) outsideDrag = null;
+	});
+	if (released) releaseEditorHold();
 }
 
 function trackOutsidePointer(x: number, y: number, buttons: number): 'stop' | 'pass' {
 	if (!outsideDrag) return 'pass';
 	if ((buttons & 1) === 0) {
-		finishOutsideSelect(x, y);
+		finishOutsideSelect(x, y, true);
 		return 'pass';
 	}
 	outsideDrag.x = x;
 	outsideDrag.y = y;
 	const mouseDown = selectionMouseDown();
-	if (!mouseDown) {
-		finishOutsideSelect(x, y);
-		return 'pass';
-	}
-	if (!pointerIsOutside(x, y)) {
+	if (!mouseDown || mouseDown.mightDrag) {
 		cancelOutsideRaf();
 		return 'pass';
 	}
-	if (mouseDown.mightDrag) {
-		scheduleOutsideTick();
+	const edge = dragEdge(editorPort(), x, y);
+	if (!edge.active) {
+		cancelOutsideRaf();
 		return 'pass';
 	}
+	outsideDrag.engaged = true;
 	extendOutsideSelection(x, y, false);
-	const box = visibleEditorBox();
-	if (box && (y < box.top - 1 || y > box.bottom + 1)) scheduleOutsideTick();
+	if (edge.scroll) scheduleOutsideTick();
 	return 'stop';
+}
+
+function rememberImageScroll(target: HTMLElement | null) {
+	const slot = target && target.closest ? target.closest('.img-slot') : null;
+	if (!slot) return;
+	const scroller = $('editor');
+	const top = scroller.scrollTop;
+	const left = scroller.scrollLeft;
+	const ownedAtPress = dragScroll;
+	const restore = () => {
+		if (dragScroll !== ownedAtPress) return;
+		if (outsideDrag && outsideDrag.engaged) return;
+		if (scroller.scrollTop !== top) scroller.scrollTop = top;
+		if (scroller.scrollLeft !== left) scroller.scrollLeft = left;
+	};
+	queueMicrotask(restore);
+	window.requestAnimationFrame(() => {
+		restore();
+		window.requestAnimationFrame(restore);
+	});
+}
+
+function blankAboveSlot(slot: HTMLElement): { left: number; right: number; top: number; bottom: number; blankTop: number } | null {
+	const rect = slot.getBoundingClientRect();
+	if (rect.width < 2 || rect.height < 2) return null;
+	const parent = slot.parentElement;
+	let lineTop: number | null = null;
+	if (parent) {
+		const lines = parent.getClientRects();
+		for (let i = 0; i < lines.length; i += 1) {
+			const line = lines[i];
+			const overlapY = Math.min(line.bottom, rect.bottom) - Math.max(line.top, rect.top);
+			const overlapX = Math.min(line.right, rect.right) - Math.max(line.left, rect.left);
+			if (overlapY > 4 && overlapX > 4) lineTop = lineTop == null ? line.top : Math.min(lineTop, line.top);
+		}
+	}
+	let previousBottom: number | null = null;
+	const prev = parent ? parent.previousElementSibling : null;
+	if (prev) {
+		const prevLines = prev.getClientRects();
+		for (let i = 0; i < prevLines.length; i += 1) {
+			const line = prevLines[i];
+			const overlapX = Math.min(line.right, rect.right) - Math.max(line.left, rect.left);
+			if (overlapX <= 4 || line.bottom > rect.top) continue;
+			if (previousBottom == null || line.bottom > previousBottom) previousBottom = line.bottom;
+		}
+	}
+	const margin = parent ? parseFloat(window.getComputedStyle(parent).marginTop) || 0 : 0;
+	const blankTop = imageBlankTop(
+		{ top: rect.top, bottom: rect.bottom, left: rect.left, right: rect.right },
+		lineTop,
+		margin,
+		previousBottom,
+	);
+	if (typeof blankTop !== 'number') return null;
+	return { left: rect.left, right: rect.right, top: rect.top, bottom: rect.bottom, blankTop: blankTop };
+}
+
+function correctCaretAboveImage(event: MouseEvent): boolean {
+	if (event.button !== 0 || !editor || !editor.view) return false;
+	const view = editor.view;
+	const hit = view.posAtCoords({ left: event.clientX, top: event.clientY });
+	if (!hit) return false;
+	const $pos = view.state.doc.resolve(hit.pos);
+	let image = $pos.nodeAfter;
+	let imagePos = $pos.pos;
+	if (!image || image.type.name !== 'image') {
+		image = $pos.nodeBefore;
+		if (!image || image.type.name !== 'image') return false;
+		imagePos = $pos.pos - image.nodeSize;
+	}
+	const slot = view.nodeDOM(imagePos) as HTMLElement | null;
+	if (!slot || !slot.getBoundingClientRect) return false;
+	const blank = blankAboveSlot(slot);
+	if (!blank) return false;
+	const side = caretAboveImage({ x: event.clientX, y: event.clientY }, blank, blank.blankTop);
+	if (!side) return false;
+	const target = side === 'before' ? imagePos : imagePos + image.nodeSize;
+	let selection;
+	try {
+		selection = TextSelection.create(view.state.doc, target);
+	} catch (_error) {
+		return false;
+	}
+	if (!selection.eq(view.state.selection)) {
+		view.dispatch(view.state.tr.setSelection(selection).setMeta('pointer', true));
+	}
+	const mouseDown = selectionMouseDown();
+	if (mouseDown) {
+		mouseDown.anchorRange = { from: target, to: target };
+		mouseDown.lastPos = target;
+	}
+	return true;
 }
 
 function bindOutsideDragSelect() {
@@ -1789,20 +1958,30 @@ function bindOutsideDragSelect() {
 		if (event.button !== 0) return;
 		if (!dom.contains(event.target as Node)) return;
 		pointerId = event.pointerId;
-		try { dom.setPointerCapture(event.pointerId); } catch (_error) { /* 捕获失败时，仍靠窗口内的 mousemove */ }
+		outsideDrag = { id: event.pointerId, x: event.clientX, y: event.clientY, raf: 0, engaged: false };
+		dragScroll = $('editor').scrollTop;
+		buttonHeldInEditor = true;
+		void post({ type: 'dragHold', down: true }).catch(() => undefined);
+		// 按下就捕获。等到已经出了这个页面再捕获，移动事件不会再进来。
+		// https://github.com/w3c/pointerevents/issues/493
+		try { dom.setPointerCapture(event.pointerId); } catch (_error) { /* 捕获失败时，还在本页里的移动仍能接着选 */ }
+		rememberImageScroll(event.target as HTMLElement | null);
 	});
 	dom.addEventListener('mousedown', (event: MouseEvent) => {
 		if (event.button !== 0 || pointerId == null) return;
-		const mouseDown = selectionMouseDown();
-		if (!mouseDown) {
-			try { dom.releasePointerCapture(pointerId); } catch (_error) { /* 没有按下中的指针 */ }
-			pointerId = null;
-			return;
+		const slot = (event.target as HTMLElement | null) && (event.target as HTMLElement).closest
+			? (event.target as HTMLElement).closest('.img-slot') as HTMLElement | null
+			: null;
+		if (slot) slot.removeAttribute('draggable');
+		if (!outsideDrag) {
+			outsideDrag = { id: pointerId, x: event.clientX, y: event.clientY, raf: 0, engaged: false };
+			if (dragScroll == null) dragScroll = $('editor').scrollTop;
 		}
-		if (mouseDown.mightDrag) {
-			try { dom.releasePointerCapture(pointerId); } catch (_error) { /* 交给原来的拖拽 */ }
+		else {
+			outsideDrag.x = event.clientX;
+			outsideDrag.y = event.clientY;
 		}
-		outsideDrag = { id: pointerId, x: event.clientX, y: event.clientY, raf: 0 };
+		correctCaretAboveImage(event);
 	});
 	root.addEventListener('mousemove', (event: MouseEvent) => {
 		const action = trackOutsidePointer(event.clientX, event.clientY, event.buttons);
@@ -1810,6 +1989,7 @@ function bindOutsideDragSelect() {
 		event.stopPropagation();
 		event.preventDefault();
 	}, true);
+	window.addEventListener('wheel', scrollByWheel, { capture: true, passive: false });
 	window.addEventListener('pointermove', (event: PointerEvent) => {
 		if (!outsideDrag || event.pointerId !== outsideDrag.id) return;
 		trackOutsidePointer(event.clientX, event.clientY, event.buttons);
@@ -1820,7 +2000,7 @@ function bindOutsideDragSelect() {
 			pointerId = null;
 		}
 		if (!outsideDrag || event.pointerId !== outsideDrag.id) return;
-		finishOutsideSelect(event.clientX, event.clientY);
+		finishOutsideSelect(event.clientX, event.clientY, true);
 		pointerId = null;
 	};
 	window.addEventListener('pointerup', finishFromPointer);
@@ -1828,14 +2008,174 @@ function bindOutsideDragSelect() {
 	dom.addEventListener('lostpointercapture', (event: PointerEvent) => {
 		if (!outsideDrag || event.pointerId !== outsideDrag.id) return;
 		if ((event.buttons & 1) !== 0) return;
-		finishOutsideSelect(event.clientX, event.clientY);
+		// 离开这一页时捕获会掉，左键可能还按着。不要据此告诉主窗口已经松手。
+		finishOutsideSelect(event.clientX, event.clientY, false);
 		pointerId = null;
 	});
 	root.addEventListener('mouseup', (event: MouseEvent) => {
 		if (!outsideDrag || event.button !== 0) return;
-		finishOutsideSelect(event.clientX, event.clientY);
+		finishOutsideSelect(event.clientX, event.clientY, true);
 		pointerId = null;
 	});
+}
+
+let mediaMenuCloser: (() => void) | null = null;
+
+function closeMediaMenu() {
+	if (mediaMenuCloser) mediaMenuCloser();
+}
+
+function fileFromDataUrl(dataUrl: string): File | null {
+	const match = String(dataUrl || '').match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,([A-Za-z0-9+/=\s]+)$/);
+	if (!match) return null;
+	const binary = atob(match[2].replace(/\s/g, ''));
+	const bytes = new Uint8Array(binary.length);
+	for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
+	const subtype = match[1].split('/')[1] || 'png';
+	return new File([bytes], 'clipboard.' + subtype, { type: match[1] });
+}
+
+function applyMenuEdit(message: any) {
+	const action = String(message.action || '');
+	const started = noteId;
+	if (action === 'copy' || action === 'cut') {
+		const picked = selectionClipboard();
+		if (!picked) {
+			setStatus('请先选中要复制的内容。');
+			return;
+		}
+		void post({ type: 'writeSelectionClipboard', text: picked.text, html: picked.html }).then((result) => {
+			if (!result || !result.ok || action !== 'cut' || !editor || noteId !== started) return;
+			editor.chain().focus().deleteSelection().run();
+		});
+		return;
+	}
+	if (action === 'pasteText') {
+		enqueuePaste(async () => {
+			if (!editor || noteId !== started) return;
+			let plain = markdownToPlain(String(message.text || ''));
+			if (!plain && message.html) {
+				const holder = document.createElement('div');
+				holder.innerHTML = String(message.html);
+				plain = holder.innerText || holder.textContent || '';
+			}
+			if (plain) editor.chain().focus().insertContent(plainTextToHtml(plain)).run();
+		});
+		return;
+	}
+	if (action !== 'paste') return;
+	const file = fileFromDataUrl(String(message.image || ''));
+	const images = file ? [file] : [];
+	enqueuePaste(() => handlePaste(started, String(message.text || ''), clipboardHtmlFragment(String(message.html || '')), images, []));
+}
+
+function mediaHit(event: MouseEvent): { kind: string; resourceId: string; href: string } | null {
+	const raw = event.target as Node | null;
+	const target = raw && raw.nodeType === 1 ? raw as HTMLElement : (raw && (raw as Text).parentElement);
+	if (!target || !target.closest) return null;
+	const slot = target.closest('.img-slot') as HTMLElement | null;
+	if (slot) {
+		const src = slot.getAttribute('data-resource-src') || '';
+		return { kind: 'image', resourceId: itemIdFromHref(src), href: src };
+	}
+	const anchor = target.closest('a') as HTMLAnchorElement | null;
+	if (anchor) {
+		const href = anchor.getAttribute('href') || '';
+		const resourceId = itemIdFromHref(href);
+		if (resourceId) return { kind: 'resource', resourceId: resourceId, href: href };
+		if (href) return { kind: 'link', resourceId: '', href: href };
+	}
+	if (event.button !== 0 || !editor) return null;
+	const selected = editor.state.selection as any;
+	if (selected.node && selected.node.type && selected.node.type.name === 'image') {
+		const src = String(selected.node.attrs.src || '');
+		return { kind: 'image', resourceId: itemIdFromHref(src), href: src };
+	}
+	return null;
+}
+
+function showFallbackMenu(entries: Array<{ id: string; label: string }>, x: number, y: number, payload: { kind: string; resourceId: string; href: string }) {
+	closeMediaMenu();
+	const menu = document.createElement('div');
+	menu.id = 'media-menu';
+	entries.forEach((entry) => {
+		if (entry.id === 'sep') {
+			const line = document.createElement('div');
+			line.className = 'media-menu-sep';
+			menu.appendChild(line);
+			return;
+		}
+		const button = document.createElement('button');
+		button.type = 'button';
+		button.textContent = entry.label;
+		button.addEventListener('click', () => {
+			closeMediaMenu();
+			void post({
+				type: 'mediaAction',
+				action: entry.id,
+				kind: payload.kind,
+				resourceId: payload.resourceId,
+				href: payload.href,
+			});
+		});
+		menu.appendChild(button);
+	});
+	menu.addEventListener('mousedown', (event) => event.preventDefault());
+	document.body.appendChild(menu);
+	menu.style.left = Math.max(0, x) + 'px';
+	menu.style.top = Math.max(0, y) + 'px';
+	const rect = menu.getBoundingClientRect();
+	if (rect.right > window.innerWidth) menu.style.left = Math.max(0, window.innerWidth - rect.width - 4) + 'px';
+	if (rect.bottom > window.innerHeight) menu.style.top = Math.max(0, window.innerHeight - rect.height - 4) + 'px';
+	const close = () => {
+		document.removeEventListener('mousedown', onPointer, true);
+		document.removeEventListener('keydown', onKey, true);
+		const scroller = document.getElementById('editor');
+		if (scroller) scroller.removeEventListener('scroll', close);
+		menu.remove();
+		if (mediaMenuCloser === close) mediaMenuCloser = null;
+	};
+	const onPointer = (event: MouseEvent) => {
+		if (menu.contains(event.target as Node)) return;
+		close();
+	};
+	const onKey = (event: KeyboardEvent) => {
+		if (event.key === 'Escape') close();
+	};
+	mediaMenuCloser = close;
+	window.setTimeout(() => {
+		document.addEventListener('mousedown', onPointer, true);
+		document.addEventListener('keydown', onKey, true);
+		const scroller = document.getElementById('editor');
+		if (scroller) scroller.addEventListener('scroll', close, { passive: true });
+	}, 0);
+}
+
+function bindMediaMenu() {
+	$('editor').addEventListener('contextmenu', (event) => {
+		const hit = mediaHit(event as MouseEvent);
+		if (!hit) return;
+		event.preventDefault();
+		event.stopPropagation();
+		const mouse = event as MouseEvent;
+		const hasSelection = Boolean(editor && !editor.state.selection.empty);
+		void post({
+			type: 'mediaMenu',
+			kind: hit.kind,
+			resourceId: hit.resourceId,
+			href: hit.href,
+			hasSelection: hasSelection,
+		}).then((result) => {
+			if (!result || !result.fallback || !Array.isArray(result.entries)) return;
+			showFallbackMenu(result.entries, mouse.clientX, mouse.clientY, {
+				kind: String(result.kind || hit.kind),
+				resourceId: String(result.resourceId || hit.resourceId),
+				href: String(result.href || hit.href),
+			});
+		}).catch(() => {
+			setStatus('右键菜单没有打开。');
+		});
+	}, true);
 }
 
 function bindClipboard() {
@@ -2877,6 +3217,7 @@ function officialPatterns(): Plugin {
 		key: new PluginKey('officialPatterns'),
 		props: {
 			handleClick(_view, _pos, event) {
+				if (correctCaretAboveImage(event as MouseEvent)) return true;
 				if (!event.ctrlKey && !event.metaKey) return false;
 				const target = event.target as HTMLElement | null;
 				const anchor = target && target.closest ? target.closest('a') : null;
@@ -3112,9 +3453,13 @@ export function startEditor() {
 		],
 		editorProps: {
 			attributes: { spellcheck: 'true' },
+			handleScrollToSelection() {
+				return suppressSelectionScroll();
+			},
 		},
 	});
 	bindClipboard();
+	bindMediaMenu();
 	bindFullCopy();
 	bindOutsideDragSelect();
 	try {
@@ -3145,13 +3490,28 @@ export function startEditor() {
 	if (api && typeof api.onMessage === 'function') {
 		api.onMessage((event: any) => {
 			const message = event && event.message && typeof event.message === 'object' ? event.message : event;
+			if (message && message.type === 'dragWheel') {
+				if (!buttonHeldInEditor) return;
+				applyHeldWheel(Number(message.deltaY), Number(message.deltaMode) || 0);
+				return;
+			}
+			if (message && message.type === 'dragHoldEnd') {
+				buttonHeldInEditor = false;
+				if (outsideDrag) finishOutsideSelect(outsideDrag.x, outsideDrag.y, false);
+				return;
+			}
 			if (message && message.type === 'fullCopy') {
 				if (message.action === 'copy') fullCopy();
 				else if (message.action === 'cut') fullCut();
 				else if (message.action === 'paste') fullPaste();
 				return;
 			}
+			if (message && message.type === 'menuEdit') {
+				applyMenuEdit(message);
+				return;
+			}
 			if (!message || message.type !== 'note' || typeof message.body !== 'string') return;
+			closeMediaMenu();
 			loadNote(String(message.noteId || ''), message.body, message, message.source === 'selection' ? 'selection' : 'update');
 		});
 	}

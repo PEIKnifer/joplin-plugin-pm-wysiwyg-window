@@ -1,5 +1,7 @@
 import joplin from 'api';
 import { MenuItemLocation, ToolbarButtonLocation } from 'api/types';
+import { handleMediaMessage } from './mediaHost';
+import { prepareDragWheel, setEditorDragHold } from './dragWheelHost';
 import * as fs from 'fs';
 import * as http from 'http';
 import * as https from 'https';
@@ -555,6 +557,13 @@ async function onMessage(handle: string, message: any) {
 			return { error: '打不开这个链接。' };
 		}
 	}
+	if (message.type === 'mediaMenu' || message.type === 'mediaAction' || message.type === 'writeSelectionClipboard') {
+		return handleMediaMessage(handle, message);
+	}
+	if (message.type === 'dragHold') {
+		void setEditorDragHold(handle, message.down === true);
+		return { ok: true };
+	}
 	if (message.type === 'searchNotes') {
 		const query = String(message.query || '').trim();
 		if (!query) return { items: [] };
@@ -568,6 +577,7 @@ async function onMessage(handle: string, message: any) {
 joplin.plugins.register({
 	onStart: async function() {
 		await loadPlaces();
+		void prepareDragWheel();
 		await joplin.views.editors.register('wysiwygWindow', {
 			onActivationCheck: async (event) => Boolean(event.noteId),
 			onSetup: async (handle) => {
