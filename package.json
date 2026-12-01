@@ -1,6 +1,6 @@
 {
   "name": "joplin-plugin-pm-wysiwyg-window",
-  "version": "1.0.6",
+  "version": "1.0.7",
   "description": "可切换的所见即所得编辑器。图片按尺寸占位，只解码视口附近。保存按 Joplin 富文本的整篇 HTML 转 Markdown。",
   "scripts": {
     "dist": "webpack --env joplin-plugin-config=buildMain && webpack --env joplin-plugin-config=buildExtraScripts && webpack --config webpack.webview.js && webpack --env joplin-plugin-config=createArchive",

@@ -108,6 +108,7 @@ const SHELL = `<!DOCTYPE html>
 		<div class="find-actions">
 			<button id="find-options" type="button">首选项</button>
 			<button id="find-go" type="button">查找</button>
+			<button id="find-from-start" type="button">从头搜索</button>
 			<button id="replace-one" type="button" disabled>替换</button>
 			<button id="replace-all" type="button" disabled>全部替换</button>
 			<button id="find-close" type="button">关闭</button>

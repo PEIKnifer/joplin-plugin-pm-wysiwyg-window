@@ -954,7 +954,7 @@ function reapplyOpenFind() {
 	paintFind(true, false);
 }
 
-function stepFind(forward: boolean) {
+function stepFind(forward: boolean, fromStart = false) {
 	const input = $('find-q') as HTMLInputElement;
 	const query = input.value;
 	if (!editor) return;
@@ -963,12 +963,18 @@ function stepFind(forward: boolean) {
 		input.focus();
 		return;
 	}
-	if (query !== armedQuery || !matches.length) {
-		collectMatches(query);
-		armedQuery = query;
-		const origin = editor.state.selection.from;
-		const index = matches.findIndex((match) => match.to > origin);
-		matchIndex = index < 0 ? 0 : index;
+	if (fromStart || query !== armedQuery || !matches.length) {
+		if (query !== armedQuery || !matches.length) {
+			collectMatches(query);
+			armedQuery = query;
+		}
+		if (fromStart) {
+			matchIndex = 0;
+		} else {
+			const origin = editor.state.selection.from;
+			const index = matches.findIndex((match) => match.to > origin);
+			matchIndex = index < 0 ? 0 : index;
+		}
 	} else if (matches.length) {
 		matchIndex = (matchIndex + (forward ? 1 : matches.length - 1)) % matches.length;
 	}
@@ -2738,6 +2744,7 @@ function bindFind() {
 		if (box) box.addEventListener('change', () => dropFindResults());
 	});
 	$('find-go').addEventListener('click', () => stepFind(true));
+	$('find-from-start').addEventListener('click', () => stepFind(true, true));
 	$('find-options').addEventListener('click', () => {
 		const menu = document.getElementById('find-option-menu');
 		if (menu) menu.hidden = !menu.hidden;
